@@ -700,6 +700,28 @@
       padding-bottom: 10px;
       border-bottom: 1px solid #222;
     }
+    .activity-table a { color: inherit; text-decoration: none; }
+    .activity-table a:hover, .activity-table a:focus-visible { color: #ff003b; text-decoration: underline; }
+    .activity-qty { color: var(--muted); font-size: 12px; white-space: nowrap; }
+    .activity-note {
+      color: var(--muted);
+      font-size: 12px;
+      font-family: 'DM Mono', monospace;
+      margin-top: 16px;
+    }
+    /* pantalla angosta: cada venta en tres líneas (pieza y precio · colección y hace cuánto · de quién a quién) */
+    @media (max-width: 1000px) {
+      .activity-table, .activity-table tbody { display: block; }
+      .activity-table .activity-header-row { display: none; }
+      .activity-table tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; padding: 14px 0; }
+      .activity-table td { padding: 0; }
+      .activity-table td.col-name { grid-area: 1 / 1; overflow-wrap: anywhere; }
+      .activity-table td.col-price { grid-area: 1 / 2; text-align: right; }
+      .activity-table td.col-collection { grid-area: 2 / 1; max-width: none; }
+      .activity-table td.col-time { grid-area: 2 / 2; font-size: 12px; }
+      .activity-table td.col-addr { grid-row: 3; font-size: 11px; }
+      .activity-table td.col-addr.to { text-align: right; }
+    }
   </style>
 </head>
 <body>
@@ -1509,6 +1531,8 @@ const svgDecoder = (() => {
   var _OS_API_KEY = '__OS_API_KEY__';
 
   var _collections = [
+    { slug: 'fully-onchain-dying-systems',              name: 'Dying Systems' },
+    { slug: 'flourishing-system',                      name: 'Flourishing System' },
     { slug: 'modulo-139579337',                        name: 'Modulo' },
     { slug: 'modulo-artifact-870565944',               name: 'Modulo Artifacts' },
     { slug: 'dead-kernel-theory',                      name: 'Dead Kernel Theory' },
@@ -1539,9 +1563,22 @@ const svgDecoder = (() => {
   }
 
   function _shortAddr(addr) {
-    if (!addr) return '—';
+    if (!addr || !addr.slice) return '—';
     return addr.slice(0, 6) + '...' + addr.slice(-4);
   }
+
+  // lo que llega de OpenSea va a innerHTML: siempre pasa por acá
+  function _esc(s) {
+    return String(s).replace(/[&<>"']/g, function(c) { return '&#' + c.charCodeAt(0) + ';'; });
+  }
+
+  // link a la pieza, sólo si es de opensea.io
+  function _osLink(nft) {
+    var u = nft && nft.opensea_url;
+    return typeof u === 'string' && u.indexOf('https://opensea.io/') === 0 ? u : '';
+  }
+
+  var _SALES = 10;  // filas de la tabla; se piden otras tantas por colección, si no una con muchas ventas seguidas queda cortada
 
   function _loadActivity() {
     var el = document.getElementById('activity-content');
@@ -1551,20 +1588,21 @@ const svgDecoder = (() => {
     var headers = { 'Accept': 'application/json' };
     if (_OS_API_KEY) headers['x-api-key'] = _OS_API_KEY;
 
-    var authBlocked = 0;
+    var authBlocked = 0, missing = 0;
     var reqs = _collections.map(function(c) {
       return fetch(
-        'https://api.opensea.io/api/v2/events/collection/' + c.slug + '?event_type=sale&limit=5',
+        'https://api.opensea.io/api/v2/events/collection/' + c.slug + '?event_type=sale&limit=' + _SALES,
         { headers: headers }
       )
       .then(function(r) {
         if (r.status === 401 || r.status === 403) { authBlocked++; return { asset_events: [] }; }
-        return r.ok ? r.json() : { asset_events: [] };
+        if (!r.ok) throw new Error(r.status);
+        return r.json();
       })
       .then(function(d) {
         return (d.asset_events || []).map(function(e) { e._col = c.name; return e; });
       })
-      .catch(function() { return []; });
+      .catch(function() { missing++; return []; });
     });
 
     Promise.all(reqs).then(function(batches) {
@@ -1577,36 +1615,43 @@ const svgDecoder = (() => {
 
       var events = [].concat.apply([], batches);
       events.sort(function(a, b) { return (b.closing_date || 0) - (a.closing_date || 0); });
-      events = events.slice(0, 10);
+      events = events.slice(0, _SALES);
 
-      if (!events.length) { el.innerHTML = '<span class="activity-loading">No recent sales found.</span>'; return; }
+      missing += authBlocked;
+      var note = missing ? '<p class="activity-note">' + missing + ' of ' + _collections.length
+        + ' collections didn\'t load, so some sales may be missing. Try again in a minute.</p>' : '';
+
+      if (!events.length) { el.innerHTML = note || '<span class="activity-loading">No recent sales found.</span>'; return; }
 
       var rows = events.map(function(e) {
         var decimals = (e.payment && e.payment.decimals != null) ? e.payment.decimals : 18;
         var symbol   = (e.payment && e.payment.symbol) ? e.payment.symbol : 'ETH';
         var price    = e.payment ? (parseInt(e.payment.quantity) / Math.pow(10, decimals)).toFixed(4) + ' ' + symbol : '—';
         var name     = (e.nft && e.nft.name) ? e.nft.name : '#' + (e.nft && e.nft.identifier ? e.nft.identifier : '?');
+        var link     = _osLink(e.nft);
+        var piece    = link ? '<a href="' + _esc(link) + '" target="_blank" rel="noopener">' + _esc(name) + '</a>' : _esc(name);
+        if (e.quantity > 1) piece += ' <span class="activity-qty">×' + _esc(e.quantity) + '</span>';   // el precio es el total de todas
         var col      = e._col || '—';
         var seller   = _shortAddr(e.seller);
         var buyer    = _shortAddr(e.buyer);
         var time     = e.closing_date ? _timeAgo(e.closing_date * 1000) : '—';
         return '<tr>'
-          + '<td class="col-name">' + name + '</td>'
-          + '<td class="col-collection">' + col + '</td>'
-          + '<td class="col-price">' + price + '</td>'
-          + '<td class="col-addr">' + seller + '</td>'
-          + '<td class="col-addr">→ ' + buyer + '</td>'
-          + '<td class="col-time">' + time + '</td>'
+          + '<td class="col-name">' + piece + '</td>'
+          + '<td class="col-collection">' + _esc(col) + '</td>'
+          + '<td class="col-price">' + _esc(price) + '</td>'
+          + '<td class="col-addr">' + _esc(seller) + '</td>'
+          + '<td class="col-addr to">→ ' + _esc(buyer) + '</td>'
+          + '<td class="col-time">' + _esc(time) + '</td>'
           + '</tr>';
       }).join('');
 
       el.innerHTML = '<table class="activity-table">'
         + '<tr class="activity-header-row">'
         + '<td>Piece</td><td>Collection</td><td>Price</td><td>From</td><td>To</td><td style="text-align:right">When</td>'
-        + '</tr>' + rows + '</table>';
+        + '</tr>' + rows + '</table>' + note;
     })
     .catch(function(err) {
-      el.innerHTML = '<span class="activity-error">Error: ' + err.message + '</span>';
+      el.innerHTML = '<span class="activity-error">Error: ' + _esc(err.message) + '</span>';
     });
   }
 </script>
